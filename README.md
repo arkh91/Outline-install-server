@@ -1,35 +1,52 @@
 # Outline server with key panel
 
-`install_server.sh` installs the stock Outline server (Shadowbox + Watchtower) plus a small service, `outline-panel`,
-that adds usage, online status, time limits, pause/resume, key editing and one device per key.
-Keys stay normal Outline keys (`ss://` URLs work in the Outline Client). `outline_panel.py` is the panel on its own;
-it is already embedded in the installer (byte-identical), so you only need `install_server.sh`.
+`install_server.sh` installs the Outline server (Shadowbox), a patched `outline-ss-server` ("device guard") and a
+service, `outline-panel`, that adds usage, online status, time limits, pause/resume, key editing and one device per key.
+Keys stay normal Outline keys (`ss://` URLs work in the Outline Client), and **all keys share one port**.
+
+## Requirements
+
+- x86_64 Linux with systemd, run as root
+- `curl` (the installer itself uses it)
+- Docker (offered if missing); `python3`, `iproute2` and `iptables` are installed if missing
 
 ## Install
 
-Run as root on x86_64 Linux with systemd (Docker is offered if missing; python3, iptables, conntrack are installed if missing):
+    sudo bash -c "$(wget -qO- https://raw.githubusercontent.com/arkh91/Outline-install-server/refs/heads/main/install_server.sh)" install_server.sh --api-port=11111 --keys-port=24443
 
-    sudo bash -c "$(wget -qO- https://raw.githubusercontent.com/arkh91/Outline-install-server/refs/heads/main/install_server.sh)" install_server.sh --api-port=11111
+| Flag | Meaning | Default |
+|---|---|---|
+| `--api-port` | Management API port | random |
+| `--keys-port` | The one port all access keys use | chosen by Outline |
+| `--hostname` | Host name or IP put into the API URL and access keys | detected public IPv4 |
 
-Flags: `--hostname`, `--api-port`, `--keys-port` (first port of the key range), `--port-range <first>-<last>` (default `20000-20999`).
+The two ports must be different and free. Check with `ss -lntup`.
 
-**Open in your cloud firewall:** the API port (TCP) and the whole key port range (TCP **and** UDP). Every key gets its own
-port from that range; this is what makes one-device-per-key, online status and pause possible. ufw/firewalld are opened automatically if active.
+**Open in your cloud firewall:** the API port (TCP) and the key port (TCP **and** UDP).
+ufw or firewalld is opened automatically if active.
 
-The installer prints the usual `{"apiUrl":...,"certSha256":...}` line for Outline Manager / your app.
+The first run takes a few minutes because the device guard is compiled on your server. At the end the installer prints the
+`{"apiUrl":...,"certSha256":...}` line for Outline Manager.
+
+## Menu (install, repair, uninstall)
+
+    sudo bash outline-menu.sh
+
+`outline-menu.sh` can install, restart (quick repair), reinstall while keeping keys (full repair), uninstall, show status
+and edit the panel settings with `vi`. It checks for busy ports before installing.
 
 ## Features
 
 | Feature | Behaviour |
 |---|---|
-| Kept traffic | Per-key kernel counters, saved to `state.json`; survive restarts and reboots |
-| One device per key | Newest device wins, the older one is cut off; scanners/probes don't count. A blocked device may return once the owner has been idle 60 s |
-| Online / last seen | Last real traffic on the key's port; online = within 180 s (`lastSeen`, `lastHandshake`) |
+| Kept traffic | Each key gets an inner IP on the virtual interface `outline`; the kernel counts its traffic, saved to `state.json` |
+| One device per key | Newest device wins, the older one is cut off. The older one may return once the newer has been gone 60 s |
+| Online / last seen | Based on the key's last traffic; online = within 180 s |
 | Live rate | `liveUploadBps`, `liveDownloadBps` per key |
 | Time limit | Date, duration from now, duration after first connection, or none |
 | Usage | `uploadBytes`, `downloadBytes`, `totalBytes`, optional data limit |
-| Pause / resume | Blocks the key's port; stays blocked across reboots |
-| Edit | Name, traffic, time limit, paused, singleDevice |
+| Pause / resume | Drops the key's traffic in the firewall; stays paused across reboots |
+| Edit | Name, traffic limit, time limit, paused, singleDevice |
 
 ## API
 
@@ -47,24 +64,35 @@ Base: `https://<host>:<api-port>/<secret>` (self-signed; pin `certSha256`). Unkn
 | `PUT\|DELETE /access-keys/<id>/limit` (`/data-limit`) | Set / clear traffic limit |
 | `PUT\|DELETE /access-keys/<id>/expiry` | Set / clear time limit |
 | `POST /access-keys/<id>/reset-usage` | Zero the usage |
-| `POST /access-keys/<id>/migrate-port` | Give an old shared-port key its own port (its access URL changes) |
 | `DELETE /access-keys/<id>` | Delete |
 
 Values: `traffic` = `"20G"` (decimal), `"20GiB"`, bytes, or `"unlimited"`; `{"limit":{"bytes":N}}` also works.
-`expires` = `"30d"`, `"12h"`, `"2w"`, `"1m"` (month), `"1y"`, `"never"` or a date; `expiresOn` = `"2026-12-31"` or `"2026-12-31 18:00"` (server time);
+`expires` (counted from now) = `"30d"`, `"12h"`, `"2w"`, `"1m"` (month), `"1y"`, `"never"` or a date; `expiresOn` = `"2026-12-31"` or `"2026-12-31 18:00"` (server time);
 `expiresAfterFirstConnection` = `"30d"`.
 
 ## Operate
 
 - Logs: `journalctl -u outline-panel -f`
-- Settings: `vi /opt/outline/panel/config.json`, then `systemctl restart outline-panel`
-- Files: `/opt/outline/panel/` (`panel.py`, `config.json`, `state.json`); units `outline-panel` and `outline-panel-firewall` (restores blocks at boot before Docker)
-- Re-running the installer rewrites `config.json` (new secret/ports/cert); keys and usage in `state.json` are kept.
+- Settings: `vi /opt/outline/panel/config.json`, then `systemctl restart outline-panel-net outline-panel`
+- Files: `/opt/outline/panel/` (`panel.py`, `config.json`, `state.json`), `/opt/outline/guard/`, `/opt/outline/access.txt`
+- Services: `outline-panel`, and `outline-panel-net` (restores the interface and blocks at boot, before Docker)
+- Automatic updates are off: the installer removes Watchtower, because a new image may not match the patched proxy.
+
+### Running the installer again
+
+- Keys, usage and limits are kept.
+- The API secret and certificate change, so paste the new line into Outline Manager.
+- Pass the same `--api-port` and `--keys-port` (and `--hostname`, if you used it).
+- One additional key is created on every run; delete it if you do not need it.
+
+## Troubleshooting
+
+**`OSError: [Errno 98] Address already in use`** at "Waiting for key panel": another program holds the API port.
+Find it with `ss -ltnp 'sport = :11111'` (use your port), then stop it or run the installer with another `--api-port`.
 
 ## Limits
 
 - Devices behind the same public IP count as one device; IPv6 is grouped by /64.
 - "Handshake" = last traffic (Shadowsocks has no handshake).
-- Keys created before the panel on one shared port show as `unmanaged` and can't be paused/limited until migrated.
-- Traffic is counted at the port (wire bytes), so a flood aimed at a key's port counts against it.
-- Tested against a fake Shadowbox on a real kernel; try one real server with two phones before rollout.
+- IPv6-only destinations are not reachable through keys.
+- The inner address pool is `10.250.0.0/16`. If your machine already routes it, set `EGRESS_POOL` to another private /16.
