@@ -98,6 +98,32 @@ ask_api_port() {
   done
 }
 
+# Usage: port=$(ask_key_port <current>) -> asks until a valid, free key port is given; Enter keeps the current one
+ask_key_port() {
+  local port
+  while true; do
+    read -rp "Access key port [${1:-random}]: " port || return 1
+    port="${port:-$1}"
+    [[ -z "${port}" ]] && return 0
+    if ! valid_port "${port}"; then
+      warn "Invalid port."
+    elif port_free "${port}" -ltu; then
+      echo "${port}"
+      return 0
+    fi
+  done
+}
+
+# Usage: move_keys <port> -> stops the container and puts every existing key on that port
+move_keys() {
+  if have docker; then docker stop "${CONTAINER_NAME}" >/dev/null 2>&1; fi
+  python3 -I -c 'import json,sys
+path, port = sys.argv[1], int(sys.argv[2])
+with open(path) as f: data = json.load(f)
+for key in data.get("accessKeys", []): key["port"] = port
+with open(path, "w") as f: json.dump(data, f)' "${KEYS_CONFIG}" "$1"
+}
+
 # Usage: is_installed -> succeeds when any part of the server is present
 is_installed() {
   [[ -d "${SHADOWBOX_DIR}/persisted-state" || -f "${UNIT_DIR}/outline-panel.service" ]]
@@ -125,6 +151,11 @@ run_installer() {
     return 1
   fi
   say "Installer SHA-256: $(sha256sum "${tmp}/install_server.sh" | cut -d' ' -f1)"
+  if [[ -n "${MOVE_KEYS_TO:-}" ]] && ! move_keys "${MOVE_KEYS_TO}"; then
+    warn "Could not move the keys. The installer was not run."
+    rm -rf "${tmp}"
+    return 1
+  fi
   bash "${tmp}/install_server.sh" "$@"
   rc=$?
   rm -rf "${tmp}"
@@ -204,15 +235,20 @@ full_repair() {
   name="$(json_get "${SERVER_CONFIG}" name)"
 
   api="${api:-${DEFAULT_API_PORT}}"
-  # Existing keys are tied to the key port, so it cannot simply be changed here.
-  if [[ -n "${keys}" ]] && ! port_free "${keys}" -ltu; then
-    warn "Free the key port ${keys}, then run Full repair again."
-    return 1
+  local old_keys="${keys}" move=""
+  keys="$(ask_key_port "${old_keys}")" || return 1
+  if [[ -n "${old_keys}" && "${keys}" != "${old_keys}" ]]; then
+    echo "Existing keys are on port ${old_keys}."
+    echo "Moving them means every user needs a new access URL."
+    if ask_yes "Move existing keys to port ${keys}?"; then
+      move="${keys}"
+    else
+      echo "Only new keys will use ${keys}. Keep port ${old_keys} open in your firewall too."
+    fi
   fi
-  if ! port_free "${api}" -lt; then
-    echo "Choose another API port, or press Ctrl+C, stop that program and retry."
-    api="$(ask_api_port "$(( api < 65535 ? api + 1 : api - 1 ))" "${keys}")" || return 1
-  fi
+  # Suggest the next port when another program holds the current API port.
+  port_free "${api}" -lt || api="$(( api < 65535 ? api + 1 : api - 1 ))"
+  api="$(ask_api_port "${api}" "${keys}")" || return 1
 
   local -a flags=("--api-port=${api}")
   [[ -n "${keys}" ]] && flags+=("--keys-port=${keys}")
@@ -222,7 +258,13 @@ full_repair() {
   local before had_list=0
   before="$(key_ids)" && had_list=1
 
-  SB_DEFAULT_SERVER_NAME="${name}" run_installer "${flags[@]}" && check_panel || { warn "Repair failed."; return 1; }
+  if ! { SB_DEFAULT_SERVER_NAME="${name}" MOVE_KEYS_TO="${move}" run_installer "${flags[@]}" && check_panel; }; then
+    warn "Repair failed. Run Full repair again after fixing the cause."
+    # Do not leave the server stopped if the keys were being moved.
+    local start="${SHADOWBOX_DIR}/persisted-state/start_container.sh"
+    [[ -n "${move}" && -x "${start}" ]] && "${start}" >/dev/null 2>&1
+    return 1
+  fi
 
   (( had_list )) && [[ -n "${before}" ]] && remove_extra_keys "${before}"
   return 0
